@@ -1,0 +1,238 @@
+name: Build & Release @yuyi919/ttsc-typia
+
+on:
+  schedule:
+    - cron: "0 */12 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force rebuild even if tag already exists"
+        type: boolean
+        default: false
+      ts_version:
+        description: "Override typescript version (leave empty for latest)"
+        type: string
+        default: ""
+      typia_version:
+        description: "Override typia version (leave empty for latest)"
+        type: string
+        default: ""
+      ttsc_version:
+        description: "Override ttsc version (leave empty for latest)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      ts_ver: ${{ steps.check.outputs.ts_ver }}
+      typia_ver: ${{ steps.check.outputs.typia_ver }}
+      ttsc_ver: ${{ steps.check.outputs.ttsc_ver }}
+    steps:
+      - name: Query latest npm versions
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TS_VER="${{ inputs.ts_version }}"
+          TYPIA_VER="${{ inputs.typia_version }}"
+          TTSC_VER="${{ inputs.ttsc_version }}"
+
+          [ -z "$TS_VER" ] && TS_VER=$(npm view typescript version)
+          [ -z "$TYPIA_VER" ] && TYPIA_VER=$(npm view typia version)
+          [ -z "$TTSC_VER" ] && TTSC_VER=$(npm view ttsc version)
+
+          VERSION="${TYPIA_VER}-ts.${TS_VER}.ttsc.${TTSC_VER}"
+          TAG="v${VERSION}"
+
+          echo "ts_ver=${TS_VER}" >> "$GITHUB_OUTPUT"
+          echo "typia_ver=${TYPIA_VER}" >> "$GITHUB_OUTPUT"
+          echo "ttsc_ver=${TTSC_VER}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ inputs.force }}" != "true" ]] && gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists, skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Will build ${TAG} (typescript@${TS_VER}, typia@${TYPIA_VER}, ttsc@${TTSC_VER})"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            os: ubuntu-latest
+            ext: ""
+          - target: darwin-arm64
+            os: macos-latest
+            ext: ""
+          - target: win32-x64
+            os: windows-latest
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache Go build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/AppData/Local/go-build
+          key: gocache-${{ matrix.target }}-${{ needs.check-upstream.outputs.ts_ver }}-${{ needs.check-upstream.outputs.typia_ver }}
+          restore-keys: |
+            gocache-${{ matrix.target }}-${{ needs.check-upstream.outputs.ts_ver }}-
+            gocache-${{ matrix.target }}-
+
+      - name: Install exact toolchain
+        shell: bash
+        run: |
+          mkdir -p build-env
+          cp -r smoke build-env/
+          cd build-env
+          npm init -y >/dev/null
+          npm install "typia@${{ needs.check-upstream.outputs.typia_ver }}"
+          npm install -D \
+            "typescript@${{ needs.check-upstream.outputs.ts_ver }}" \
+            "ttsc@${{ needs.check-upstream.outputs.ttsc_ver }}"
+
+      - name: Build native plugin & extract standalone ttsc-typia binary
+        shell: bash
+        run: |
+          cd build-env
+          npx ttsc -p smoke/tsconfig.json
+
+          BIN=$(find node_modules/.cache/ttsc/plugins -maxdepth 2 -type f \( -name "plugin" -o -name "plugin.exe" \) | head -n 1)
+          test -n "$BIN"
+
+          mkdir -p ../dist
+          OUT="../dist/ttsc-typia-${{ matrix.target }}${{ matrix.ext }}"
+          cp "$BIN" "$OUT"
+
+          if [[ "${{ matrix.target }}" == "linux-x64" ]] && command -v strip >/dev/null; then
+            strip -s "$OUT" || true
+          fi
+
+          # Verify standalone binary directly (without ttsc host)
+          rm -rf smoke/dist
+          "$OUT" check --tsconfig=smoke/tsconfig.json
+          "$OUT" build --tsconfig=smoke/tsconfig.json
+          node smoke/dist/index.js
+          ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/ttsc-typia-${{ matrix.target }}${{ matrix.ext }}
+
+  release:
+    needs: [check-upstream, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums & manifest
+        run: |
+          cd artifacts
+          sha256sum ttsc-typia-* > SHA256SUMS.txt
+          cat <<EOF > manifest.json
+          {
+            "version": "${{ needs.check-upstream.outputs.version }}",
+            "tag": "${{ needs.check-upstream.outputs.tag }}",
+            "typescript": "${{ needs.check-upstream.outputs.ts_ver }}",
+            "typia": "${{ needs.check-upstream.outputs.typia_ver }}",
+            "ttsc": "${{ needs.check-upstream.outputs.ttsc_ver }}"
+          }
+          EOF
+
+      - name: Prepare npm packages
+        run: |
+          node scripts/prepare-npm-packages.mjs \
+            artifacts \
+            npm-dist \
+            "${{ needs.check-upstream.outputs.version }}" \
+            "${{ needs.check-upstream.outputs.ts_ver }}" \
+            "${{ needs.check-upstream.outputs.typia_ver }}" \
+            "${{ needs.check-upstream.outputs.ttsc_ver }}" \
+            "https://github.com/${{ github.repository }}"
+
+      - name: Smoke test npm CLI wrapper (linux-x64)
+        run: |
+          chmod +x npm-dist/ttsc-typia-linux-x64/bin/ttsc-typia
+          TTSC_TYPIA_BINARY="$PWD/npm-dist/ttsc-typia-linux-x64/bin/ttsc-typia" \
+            node npm-dist/ttsc-typia/bin/ttsc-typia.cjs --version
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.check-upstream.outputs.tag }}"
+          NOTES="Prebuilt standalone \`ttsc-typia\` binaries & npm package \`@yuyi919/ttsc-typia@${{ needs.check-upstream.outputs.version }}\`:
+          - \`typescript@${{ needs.check-upstream.outputs.ts_ver }}\`
+          - \`typia@${{ needs.check-upstream.outputs.typia_ver }}\`
+          - \`ttsc@${{ needs.check-upstream.outputs.ttsc_ver }}\`"
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" artifacts/* \
+              --repo "${{ github.repository }}" \
+              --title "$TAG" \
+              --notes "$NOTES"
+          fi
+
+      - name: Publish npm packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::warning::NPM_TOKEN secret is not configured; skipped npm publish."
+            exit 0
+          fi
+
+          VERSION="${{ needs.check-upstream.outputs.version }}"
+          publish_if_missing() {
+            local dir="$1"
+            local name
+            name=$(node -p "require('./$dir/package.json').name")
+            if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+              echo "${name}@${VERSION} already published, skipping."
+            else
+              echo "Publishing ${name}@${VERSION}..."
+              (cd "$dir" && npm publish --access public --tag latest)
+            fi
+          }
+
+          # Publish platform binary packages first, then the meta-package
+          publish_if_missing "npm-dist/ttsc-typia-linux-x64"
+          publish_if_missing "npm-dist/ttsc-typia-darwin-arm64"
+          publish_if_missing "npm-dist/ttsc-typia-win32-x64"
+          publish_if_missing "npm-dist/ttsc-typia"
